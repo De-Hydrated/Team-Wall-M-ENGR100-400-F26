@@ -1,0 +1,20 @@
+int ledPin = 3;
+int photoPin = A0;
+int threshold = 10;
+void setup() {
+  pinMode(ledPin, OUTPUT);
+  Serial.begin(9600);
+}
+
+void loop() {
+  int lightLevel = analogRead(photoPin);
+  Serial.println(lightLevel);
+
+  if (lightLevel < threshold) {
+    digitalWrite(ledPin, HIGH); // Turn LED on in the dark
+  } else {
+    digitalWrite(ledPin, LOW);  // Turn LED off in the light
+  }
+
+  delay(200);
+}
