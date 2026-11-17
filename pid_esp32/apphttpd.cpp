@@ -18,6 +18,9 @@
 #include "fb_gfx.h"
 #include "driver/ledc.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "sdkconfig.h"
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
@@ -39,8 +42,8 @@ static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" 
 static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
 static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\nX-Timestamp: %d.%06d\r\n\r\n";
 
-httpd_handle_t stream_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
+httpd_handle_t control_httpd = NULL;
 
 typedef struct
 {
@@ -84,6 +87,87 @@ static int ra_filter_run(ra_filter_t *filter, int value)
         filter->count++;
     }
     return filter->sum / filter->count;
+}
+
+// ---- Flash LED (AI-Thinker ESP32-CAM: GPIO 4) ----
+// Driven via LEDC PWM on its own timer so it does not clash with the camera
+// XCLK clock, which already uses LEDC_TIMER_0 / LEDC_CHANNEL_0.
+#define LED_LEDC_GPIO       4
+#define LED_LEDC_CHANNEL    LEDC_CHANNEL_2
+#define LED_LEDC_TIMER      LEDC_TIMER_1
+#define LED_LEDC_FREQ       5000
+#define LED_LEDC_DUTY_RES   LEDC_TIMER_8_BIT  // duty range 0..255
+
+static int led_duty = 0;
+
+static void ledc_init(void)
+{
+    ledc_timer_config_t ledc_timer = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LED_LEDC_DUTY_RES,
+        .timer_num       = LED_LEDC_TIMER,
+        .freq_hz         = LED_LEDC_FREQ,
+        .clk_cfg         = LEDC_AUTO_CLK
+    };
+    ledc_timer_config(&ledc_timer);
+
+    ledc_channel_config_t ledc_channel = {
+        .gpio_num   = LED_LEDC_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = LED_LEDC_CHANNEL,
+        .intr_type  = LEDC_INTR_DISABLE,
+        .timer_sel  = LED_LEDC_TIMER,
+        .duty       = 0,
+        .hpoint     = 0
+    };
+    ledc_channel_config(&ledc_channel);
+}
+
+// Handles GET /control?var=flash&val=<0..255>
+static esp_err_t cmd_handler(httpd_req_t *req)
+{
+    char *buf = NULL;
+    char variable[32] = {0};
+    char value[32] = {0};
+
+    size_t buf_len = httpd_req_get_url_query_len(req) + 1;
+    if (buf_len > 1)
+    {
+        buf = (char *)malloc(buf_len);
+        if (!buf)
+        {
+            httpd_resp_send_500(req);
+            return ESP_FAIL;
+        }
+        if (httpd_req_get_url_query_str(req, buf, buf_len) != ESP_OK ||
+            httpd_query_key_value(buf, "var", variable, sizeof(variable)) != ESP_OK ||
+            httpd_query_key_value(buf, "val", value, sizeof(value)) != ESP_OK)
+        {
+            free(buf);
+            httpd_resp_send_404(req);
+            return ESP_FAIL;
+        }
+        free(buf);
+    }
+    else
+    {
+        httpd_resp_send_404(req);
+        return ESP_FAIL;
+    }
+
+    if (!strcmp(variable, "flash"))
+    {
+        led_duty = atoi(value);
+        if (led_duty < 0) led_duty = 0;
+        if (led_duty > 255) led_duty = 255;
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LED_LEDC_CHANNEL, led_duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LED_LEDC_CHANNEL);
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        return httpd_resp_send(req, NULL, 0);
+    }
+
+    httpd_resp_send_404(req);
+    return ESP_FAIL;
 }
 
 static esp_err_t stream_handler(httpd_req_t *req)
@@ -245,6 +329,8 @@ void startCameraServer()
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 16;
 
+    ledc_init();
+
     httpd_uri_t index_uri = {
         .uri = "/",
         .method = HTTP_GET,
@@ -256,12 +342,32 @@ void startCameraServer()
         .method = HTTP_GET,
         .handler = stream_handler,
         .user_ctx = NULL};
+
+    httpd_uri_t control_uri = {
+        .uri = "/control",
+        .method = HTTP_GET,
+        .handler = cmd_handler,
+        .user_ctx = NULL};
+
     ra_filter_init(&ra_filter, 20);
 
-    ESP_LOGI(TAG, "Starting web server on port: '%d'", config.server_port);
+    // Server 1 (port 80): index page + MJPEG stream. The stream handler loops
+    // forever and blocks its httpd task, so it stays on its own server so that
+    // the /control endpoint (server 2) can still answer while streaming.
+    ESP_LOGI(TAG, "Starting stream web server on port: '%d'", config.server_port);
     if (httpd_start(&camera_httpd, &config) == ESP_OK)
     {
         httpd_register_uri_handler(camera_httpd, &index_uri);
         httpd_register_uri_handler(camera_httpd, &stream_uri);
+    }
+
+    // Server 2 (port 81): /control only. A separate httpd instance (separate
+    // task) so the blocking /stream handler on server 1 cannot starve it.
+    config.server_port += 1;
+    config.ctrl_port += 1;
+    ESP_LOGI(TAG, "Starting control web server on port: '%d'", config.server_port);
+    if (httpd_start(&control_httpd, &config) == ESP_OK)
+    {
+        httpd_register_uri_handler(control_httpd, &control_uri);
     }
 }
