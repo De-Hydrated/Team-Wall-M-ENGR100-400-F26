@@ -1,5 +1,5 @@
 
-int topspeed = 200;
+int topspeed = 300;
 
 #define FORWARD 'w'
 #define LEFT 'a'

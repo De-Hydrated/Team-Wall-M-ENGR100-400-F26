@@ -7,6 +7,9 @@
 #include "camera_pins.h"
 #define port 5005
 
+const int LED = 4;
+const int LEDsignalPin = 13;
+
 const char *ssid_STA = "ENGR100-400"; // Enter the router name
 const char *password_STA = "notapwd777"; // Enter the router password
 
@@ -19,7 +22,7 @@ WiFiServer server(port);
 void startCameraServer();
 
 // define PID control constants
-#define K_P 1.20
+#define K_P 1.70
 #define K_I 0.00
 #define K_D 0.00
 #define BASE_SPEED 100
@@ -149,9 +152,19 @@ void setup() {
   Serial.println("Starting camera server...");
   startCameraServer();
   Serial.println("Camera server started.");
+
+  pinMode(LED, OUTPUT);
+  pinMode(LEDsignalPin, INPUT);
+  digitalWrite(LED, HIGH);
 }
 
 void loop() {
+
+  if (digitalRead(LEDsignalPin) == HIGH) {
+  digitalWrite(LED, LOW); // Turn flash LED ON
+  } else {
+  digitalWrite(LED, HIGH);  // Turn flash LED OFF
+  }
   // Put your main code here, to run repeatedly:
   WiFiClient client = server.available();           // Listen for incoming clients
   if (client) {                                     // If you get a client,
@@ -169,8 +182,8 @@ void loop() {
         float cte = raw_input.toFloat(); // convert raw_input into the actual cte float
         float dt = 0.2; // set to 0.2 for stability
 
-        float left_factor = 1.0; // if robot leans right, increase left factor
-        float right_factor = 1.0; // if robot leans left, increase right factor
+        float left_factor = -1.0; // if robot leans right, increase left factor
+        float right_factor = -1.0; // if robot leans left, increase right factor
 
         float speed_correction = pid_control(cte, dt); // perform PID control on received cte BEST VALUE: 0.25
         float left_side_speed = constrain(BASE_SPEED - speed_correction * left_factor, 0, TOP_SPEED);
@@ -181,6 +194,12 @@ void loop() {
         String pid_cmd = String(left_side_speed) + "," + String(right_side_speed) + "," + String(direction);
         Serial.println(pid_cmd); // send PID values to Arduino Nano
         client.println(pid_cmd); // send PID values back to laptop for debugging
+
+        if (digitalRead(LEDsignalPin) == HIGH) {
+          digitalWrite(LED, HIGH); // Turn flash LED ON
+        } else {
+          digitalWrite(LED, LOW);  // Turn flash LED OFF
+        }
       }
     }
     Serial.println("STOP");

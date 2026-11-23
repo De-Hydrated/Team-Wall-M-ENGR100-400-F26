@@ -1,30 +1,30 @@
 #include <Servo.h>
 
 // Define pins and variables relating to the ultrasonic sensor
-const int trigPin = /*TODO*/;
-const int echoPin = /*TODO*/;
+const int trigPin = 7;
+const int echoPin = 8;
 long duration;
 float distance;
-float floorDist = /*TODO*/;
-float tolerance = /*TODO*/;
+float floorDist = 130;
+float tolerance = 10;
 
 // Define things related to the servo
 Servo plow;
-const int upPos = /*TODO*/;
-const int downPos = /*TODO*/;
-const int servoPin = /*TODO*/;
+const int upPos = 180;
+const int downPos = 93;
+const int servoPin = 11;
 bool plowDown = false;
 
 // Define LED pins
-const int whiteLEDPin = /*TODO*/;
-const int redLEDPin = /*TODO*/;
-const int orangeLEDPin = /*TODO*/;
+const int whiteLEDPin = 4;
+const int redLEDPin = 2;
+const int orangeLEDPin = 3;
 int LEDState = 0;
 
 // Define camera light things
-const int photoResistorPin = /*TODO*/; // Should be an analog pin
-const int cameraLEDPin = /*TODO*/;
-const int threshold = 400; // Adjust based on room lighting
+const int photoResistorPin = A7; // Should be an analog pin
+const int threshold = 30; // Adjust based on room lighting
+const int cameraLEDPin = 7;
 
 // Timing variables
 const unsigned long sensorInterval = 200;
@@ -47,7 +47,7 @@ void setup() {
   pinMode(orangeLEDPin, OUTPUT);
 
   // Initialize camera light pins
-  pinMode(cameraLEDPin, OUTPUT);
+  //pinMode(cameraLEDPin, OUTPUT);
   pinMode(photoResistorPin, INPUT);
 
   // Initialize serial monitor
@@ -58,8 +58,8 @@ void loop() {
   unsigned long currentMillis = millis();
 
   // LED task
-  if (currentMillis - prevLEDMillis >= LEDInterval) {
-    prevLEDMillis = currentMillis;
+  if (currentMillis - prevLedMillis >= LEDInterval) {
+    prevLedMillis = currentMillis;
 
     if (LEDState == 0) {
       digitalWrite(whiteLEDPin, HIGH);
@@ -80,7 +80,7 @@ void loop() {
   }
 
   // US sensor and camera LED task
-  if (currentMillis - prevSensorMillis >= SensorInterval) {
+  if (currentMillis - prevSensorMillis >= sensorInterval) {
     prevSensorMillis = currentMillis;
 
     // Reset trig pin
@@ -97,6 +97,7 @@ void loop() {
 
     // Calculate distance in cm
     distance = (duration * 0.0343) / 2;
+    Serial.println(distance);
 
     // TODO: Add the filter for the ultrasonic sensor data
 
