@@ -1,0 +1,6 @@
+path: 'C:/Users/simon_3l10k28/Desktop/T-ENGR_100_FP/Team-Wall-M-ENGR100-400-F26/NN Training/dataset'
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: tape
