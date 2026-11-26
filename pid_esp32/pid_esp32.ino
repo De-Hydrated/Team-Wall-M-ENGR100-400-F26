@@ -21,14 +21,6 @@ WiFiServer server(port);
 
 void startCameraServer();
 
-// define PID control constants
-#define K_P 1.70
-#define K_I 0.00
-#define K_D 0.00
-#define BASE_SPEED 100
-#define TOP_SPEED 255
-#define INFLECTION_POINT 30.0
-
 void cameraServerSetup() {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -106,38 +98,6 @@ void WiFiSetup() {
   WiFi.setAutoReconnect(true);
 }
 
-float pid_control(float error, float dt) {
-  static float integral = 0;
-  static float lastError = 0;
-
-  // TODO: compute error integral (error accumulation scaled by time)
-  integral += K_I * error;
-
-  // TODO: compute error derivative (derivative approximation)
-  float derivative = K_D * ((error - lastError) / dt);
-
-  // TODO: compute output (sum of scaled P, I, D error values)
-  float output = (K_P * error) + integral + derivative;
-
-  // keep last value, return computed output
-  lastError = error;
-  return output;
-}
-
-char determine_direction(float cte) {
-  if (cte >= INFLECTION_POINT) {
-    return 'a'; // turn left
-  }
-
-  else if (cte <= -INFLECTION_POINT) {
-    return 'd'; // turn right
-  }
-
-  else {
-    return 'w'; // go forward
-  }
-}
-
 void setup() {
   // Put your setup code here, to run once:
   Serial.begin(115200);
@@ -179,21 +139,10 @@ void loop() {
           continue;
         }
 
-        float cte = raw_input.toFloat(); // convert raw_input into the actual cte float
-        float dt = 0.2; // set to 0.2 for stability
-
-        float left_factor = -1.0; // if robot leans right, increase left factor
-        float right_factor = -1.0; // if robot leans left, increase right factor
-
-        float speed_correction = pid_control(cte, dt); // perform PID control on received cte BEST VALUE: 0.25
-        float left_side_speed = constrain(BASE_SPEED - speed_correction * left_factor, 0, TOP_SPEED);
-        float right_side_speed = constrain(BASE_SPEED + speed_correction * right_factor, 0, TOP_SPEED);
-
-        char direction = determine_direction(cte); // determine how to shift the car's movement based on CTE
-
-        String pid_cmd = String(left_side_speed) + "," + String(right_side_speed) + "," + String(direction);
-        Serial.println(pid_cmd); // send PID values to Arduino Nano
-        client.println(pid_cmd); // send PID values back to laptop for debugging
+        // The laptop now runs the PID control and sends the finished motor
+        // command ("left_speed,right_speed,direction"). Forward it unchanged.
+        Serial.println(raw_input); // send motor command to the Arduino Nano
+        client.println(raw_input); // send motor command back to laptop for debugging
 
         if (digitalRead(LEDsignalPin) == HIGH) {
           digitalWrite(LED, HIGH); // Turn flash LED ON

@@ -1,4 +1,18 @@
 #include <Servo.h>
+#include <math.h>    // for sqrt()
+#include <avr/wdt.h> // watchdog timer: auto-reset if the loop hangs
+
+// Changelog (recent fixes):
+// 1. Watchdog timer -> the Nano resets itself on a freeze (no manual reset).
+// 2. Auto-calibration -> clean-ground reference measured at startup, so
+//    sawdust detection survives remounting the sensor.
+// 3. Periodic plow re-assert -> re-commands the plow target every second,
+//    fixing a plow left physically "down" by a missed command.
+// 4. Plow state moved into setPlow() with a single "Plow -> UP/DOWN" debug line.
+// 5. Minimum dwell time between plow moves -> stops the servo chattering on
+//    unstable sawdust, which was drawing current spikes (freeze/brownout).
+// 6. Auto-calibration rejects unstable readings -> won't lock onto sawdust as
+//    the "clean" reference if the robot is powered on over material.
 
 // Set to false to silence all Serial output (speeds up the loop)
 const bool DEBUG = true;
@@ -8,18 +22,30 @@ const int trigPin = 7;
 const int echoPin = 8;
 float distance;  // raw distance for this sample (cm)
 
-// Reference distance (cm) from the sensor face to BARE ground (no snow).
-// The sensor must point straight at the surface it measures (see loop()).
-const float floorDist = 130;
+// ---- Stability / loose-material detection ----
+// The sensor points horizontally at a fixed reference surface a few cm away.
+// On clean, flat ground the readings are tightly clustered around
+// referenceDistance; loose material (sawdust / snow) makes them shift closer
+// and/or jump around. So we drive the plow off how much the recent readings
+// DEVIATE from the reference, not off an absolute distance.
 
-// Median-filter window (improvement 4): rejects spiky / outlier readings.
-// Larger = smoother but slower to respond. 1 = filter disabled.
-const int US_FILTER_SIZE = 5;
+// Tune to your setup (read "Dist" on the Serial monitor):
+float referenceDistance = 7.4; // clean-ground distance (cm); auto-calibrated at startup
+const float MIN_DISTANCE_CM = 2.0;   // reject readings below the ~2 cm blind zone
+const float MAX_DISTANCE_CM = 20.0;  // reject spurious far echoes (~2-3x reference)
 
-// Plow deadband (improvement 5). snowDepth = floorDist - distance (cm).
-// Two thresholds leave a "do nothing" band so the plow doesn't chatter.
-const float plowDownSnow = 10; // snowDepth >= this -> lower the plow
-const float plowUpSnow   = 5;  // snowDepth <= this -> raise the plow
+// Rolling window used to estimate the deviation.
+const int STABILITY_WINDOW = 8;      // samples in the window
+
+// RMS-deviation thresholds (cm), with a deadband so the plow doesn't chatter.
+//  deviation >= plowDownDeviation -> material present -> lower plow
+//  deviation <= plowUpDeviation   -> stable again     -> raise plow
+const float plowDownDeviation = 1.0;
+const float plowUpDeviation   = 0.5;
+
+float sampleWindow[STABILITY_WINDOW];
+int sampleIndex = 0;
+int sampleCount = 0;
 
 // Non-blocking ultrasonic state machine. pulseIn() blocks the whole sketch
 // when the echo is weak or missing (e.g. a badly-angled sensor), which can
@@ -33,8 +59,11 @@ const unsigned long usTimeoutMicros = 30000; // 30 ms = ~5 m max range
 
 // Define things related to the servo
 Servo plow;
-const int upPos = 180;
-const int downPos = 93;
+// Absolute servo shaft angles (0..180 deg), NOT relative offsets. Which value
+// maps to physically "up" vs "down" depends on the servo's mounting and the
+// horn/linkage orientation - confirm empirically, then set these accordingly.
+const int upPos = 170;
+const int downPos = 90;
 const int servoPin = 11;
 bool plowDown = false;
 
@@ -46,7 +75,7 @@ int LEDState = 0;
 
 // Define camera light things
 const int photoResistorPin = A7; // Should be an analog pin
-const int threshold = 40;    // Midpoint between "dark" and "bright"
+const int threshold = 45;    // Midpoint between "dark" and "bright"
 const int hysteresis = 5;    // Half-width of the do-nothing band (prevents flicker)
 //const int cameraLEDPin = 7;
 const int cameraLEDPin = 5;  // Active-LOW: LOW = camera light ON
@@ -55,41 +84,32 @@ bool cameraLightOn = false;
 // Timing variables
 const unsigned long sensorInterval = 200;
 const unsigned long LEDInterval = 750;
+const unsigned long plowReassertInterval = 1000; // re-command plow position (ms)
+const unsigned long plowMinDwellMs = 1500;       // min time between plow moves (anti-chatter)
 
 unsigned long prevSensorMillis = 0;
 unsigned long prevLedMillis = 0;
+unsigned long prevPlowAssertMillis = 0;
+unsigned long lastPlowChangeMillis = 0;
 
-// Median filter: returns the median of the last US_FILTER_SIZE samples.
-// A median drops single-sample spikes (e.g. a stray 290 cm echo) so the plow
-// reacts to the typical distance rather than the noisiest one.
-float medianFilter(float sample) {
-  static float window[US_FILTER_SIZE];
-  static int index = 0;
-  static bool full = false;
+// Push a new sample into the rolling window and return the root-mean-square
+// (RMS) deviation of the window from referenceDistance, in cm. This one number
+// grows both when readings jump around AND when they shift consistently closer
+// (material piled up). Returns -1 until the window is full, so the plow only
+// reacts after STABILITY_WINDOW good samples have been collected.
+float updateDeviation(float sample) {
+  sampleWindow[sampleIndex] = sample;
+  sampleIndex = (sampleIndex + 1) % STABILITY_WINDOW;
+  if (sampleCount < STABILITY_WINDOW) sampleCount++;
 
-  window[index] = sample;
-  index++;
-  if (index >= US_FILTER_SIZE) {
-    index = 0;
-    full = true;
+  if (sampleCount < STABILITY_WINDOW) return -1.0; // window not full yet
+
+  float sqSum = 0.0;
+  for (int i = 0; i < STABILITY_WINDOW; i++) {
+    float d = sampleWindow[i] - referenceDistance;
+    sqSum += d * d;
   }
-
-  int n = full ? US_FILTER_SIZE : index; // samples collected so far
-
-  // Copy and sort the window, then take the middle value
-  float sorted[US_FILTER_SIZE];
-  for (int i = 0; i < n; i++) sorted[i] = window[i];
-  for (int i = 1; i < n; i++) {
-    float key = sorted[i];
-    int j = i - 1;
-    while (j >= 0 && sorted[j] > key) {
-      sorted[j + 1] = sorted[j];
-      j--;
-    }
-    sorted[j + 1] = key;
-  }
-
-  return sorted[n / 2];
+  return sqrt(sqSum / STABILITY_WINDOW);
 }
 
 // Advance the ultrasonic reading without blocking. Returns the echo duration
@@ -122,13 +142,68 @@ long ultrasonicRead() {
   }
 }
 
+// Move the plow and remember its state. Only writes the servo on a real change
+// so we don't spam it with repeated commands.
+void setPlow(bool down) {
+  if (down == plowDown) return;
+  plow.write(down ? downPos : upPos);
+  plowDown = down;
+  if (DEBUG) {
+    Serial.print("Plow -> ");
+    Serial.println(down ? "DOWN" : "UP");
+  }
+}
+
+// Take a few quick readings at startup and return their average as the
+// clean-ground reference distance. Assumes the area in front is clear on boot.
+// Blocking pulseIn() is used here only because setup() runs once; the main
+// loop still uses the non-blocking state machine.
+float calibrateReference() {
+  const int CAL_SAMPLES = 8;
+  const float CAL_MAX_SPREAD = 2.0; // reject calibration if readings jump more than this
+  float sum = 0.0;
+  float lo = 100000.0, hi = -100000.0;
+  int count = 0;
+  for (int i = 0; i < CAL_SAMPLES; i++) {
+    digitalWrite(trigPin, LOW);
+    delayMicroseconds(2);
+    digitalWrite(trigPin, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trigPin, LOW);
+    long d = pulseIn(echoPin, HIGH, usTimeoutMicros);
+    if (d > 0) {
+      float dist = (d * 0.0343) / 2;
+      if (dist >= MIN_DISTANCE_CM && dist <= MAX_DISTANCE_CM) {
+        sum += dist;
+        if (dist < lo) lo = dist;
+        if (dist > hi) hi = dist;
+        count++;
+      }
+    }
+    delay(30); // settle between pings
+  }
+  // Only adopt the average if the surface looked stable (clean ground). If the
+  // readings were jumpy, material is probably already in front, so keep the
+  // existing reference instead of locking onto sawdust.
+  if (count > 0 && (hi - lo) <= CAL_MAX_SPREAD) {
+    return sum / count;
+  }
+  return referenceDistance;
+}
+
 void setup() {
+  wdt_disable();   // make sure the watchdog is off during the (slow) init
+
   // Initialize US sensor pins
   pinMode(trigPin, OUTPUT);
   pinMode(echoPin, INPUT);
 
-  // Initialize servo pin
+  // Initialize servo pin and raise the plow to its start position.
+  // Note: attach() drives the servo to its default (center, 90 deg), which is
+  // exactly downPos here, so we must explicitly command upPos to start raised.
   plow.attach(servoPin);
+  plow.write(upPos);   // start with the plow raised
+  delay(500);          // allow time to physically reach the raised position
 
   // Initialize LED pins
   pinMode(whiteLEDPin, OUTPUT);
@@ -141,9 +216,23 @@ void setup() {
 
   // Initialize serial monitor
   Serial.begin(9600);
+
+  // Auto-calibrate the clean-ground reference distance.
+  referenceDistance = calibrateReference();
+  if (DEBUG) {
+    Serial.print("Reference: ");
+    Serial.print(referenceDistance);
+    Serial.println(" cm");
+  }
+
+  // Enable the watchdog LAST: if the loop ever hangs >2 s, the Nano resets
+  // itself instead of needing a manual reset-button press.
+  wdt_enable(WDTO_2S);
 }
 
 void loop() {
+  wdt_reset();   // feed the watchdog: proof the loop is still running
+
   unsigned long currentMillis = millis();
 
   // LED task
@@ -206,31 +295,41 @@ void loop() {
     // Calculate distance in cm
     distance = (echoDuration * 0.0343) / 2;
 
-    // Discard physically impossible readings: below the ~2 cm blind zone or
-    // beyond ~5 m. These are noise on the echo line, not real echoes.
-    if (distance >= 2.0 && distance <= 500.0) {
-      // Median-filter the distance (improvement 4)
-      float filteredDistance = medianFilter(distance);
+    // Discard physically impossible readings (blind zone / spurious echoes).
+    if (distance >= MIN_DISTANCE_CM && distance <= MAX_DISTANCE_CM) {
+      // How far the recent readings deviate from the clean-ground reference.
+      float deviation = updateDeviation(distance);
 
       if (DEBUG) {
-        Serial.print("Raw: ");
+        Serial.print("Dist: ");
         Serial.print(distance);
-        Serial.print(" cm   Filtered: ");
-        Serial.println(filteredDistance);
+        Serial.print(" cm   Dev: ");
+        Serial.println(deviation);
       }
 
-      // Plow logic (improvement 5)
-      // snowDepth = floorDist - filteredDistance = depth of snow in cm.
-      // Two thresholds create a deadband so the plow does not oscillate.
-      float snowDepth = floorDist - filteredDistance;
-
-      if (!plowDown && snowDepth >= plowDownSnow) {
-        plow.write(downPos);   // snow present -> lower plow
-        plowDown = true;
-      } else if (plowDown && snowDepth <= plowUpSnow) {
-        plow.write(upPos);     // snow cleared -> raise plow
-        plowDown = false;
+      // Plow logic: lower on deviation (material present), raise when stable.
+      if (deviation >= 0.0) {  // window is full
+        // Minimum dwell between moves: unstable sawdust readings otherwise
+        // make the servo chatter (rapid down/up), which draws current spikes
+        // and can brown-out the Nano (the freeze you saw).
+        if (currentMillis - lastPlowChangeMillis >= plowMinDwellMs) {
+          if (!plowDown && deviation >= plowDownDeviation) {
+            setPlow(true);   // material present -> lower plow
+            lastPlowChangeMillis = currentMillis;
+          } else if (plowDown && deviation <= plowUpDeviation) {
+            setPlow(false);  // stable again -> raise plow
+            lastPlowChangeMillis = currentMillis;
+          }
+        }
       }
     }
+  }
+
+  // Re-assert the plow position periodically. This self-corrects any missed
+  // command (e.g. a power glitch at boot that left the plow physically down
+  // while the code still thinks it is up).
+  if (currentMillis - prevPlowAssertMillis >= plowReassertInterval) {
+    prevPlowAssertMillis = currentMillis;
+    plow.write(plowDown ? downPos : upPos);
   }
 }

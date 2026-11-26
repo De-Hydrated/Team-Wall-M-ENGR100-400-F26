@@ -3,3 +3,6 @@
 venv/
 env/
 saved_frames/
+
+# Neural-network training artifacts (dataset, weights, runs)
+NN Training/
