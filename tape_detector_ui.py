@@ -36,7 +36,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import torch
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from ultralytics import YOLO
 
 # ---------------------------------------------------------------------------
@@ -58,6 +58,18 @@ IMAGE_TYPES = [
 # ---------------------------------------------------------------------------
 # Core detection logic (kept separate so it is easy to test / reuse)
 # ---------------------------------------------------------------------------
+def polygon_to_mask(poly_xy, width: int, height: int) -> np.ndarray:
+    """
+    Rasterise a polygon contour (N x 2, in *pixel* coordinates) into a binary
+    H x W uint8 mask. Used for both the predicted masks and the ground truth.
+    """
+    mask = Image.new("L", (width, height), 0)
+    pts = [(float(x), float(y)) for x, y in np.asarray(poly_xy, dtype=float)]
+    if len(pts) >= 3:
+        ImageDraw.Draw(mask).polygon(pts, fill=255)
+    return (np.asarray(mask) > 0).astype(np.uint8)
+
+
 def detect_tape(model: YOLO, image_path: Path, conf_thresh: float = CONF_THRESH,
                 tape_name: str = "tape") -> dict:
     """
@@ -89,17 +101,22 @@ def detect_tape(model: YOLO, image_path: Path, conf_thresh: float = CONF_THRESH,
     tape_pixels = 0
 
     height, width = res.orig_shape
+    combined = np.zeros((height, width), dtype=np.uint8)   # union of all tape masks
     if res.boxes is not None and len(res.boxes) > 0 and res.masks is not None:
         classes = res.boxes.cls.cpu().numpy().astype(int)
         confs = res.boxes.conf.cpu().numpy()
-        masks = res.masks.data                 # (N, H, W) float tensor in [0, 1]
+        # ``res.masks.xy`` are contours in ORIGINAL pixel coords (``res.masks.data``
+        # lives at a different resolution), so we rasterise those instead.
+        polys = res.masks.xy
 
         for i, cls in enumerate(classes):
             if cls not in tape_ids or float(confs[i]) < conf_thresh:
                 continue
             num_detections += 1
             best_conf = float(confs[i]) if best_conf is None else max(best_conf, float(confs[i]))
-            tape_pixels += int((masks[i] > 0.5).sum().item())
+            binmask = polygon_to_mask(polys[i], width, height)
+            combined = np.maximum(combined, binmask)
+            tape_pixels += int(binmask.sum())
 
     has_tape = tape_pixels > 0
 
@@ -115,6 +132,7 @@ def detect_tape(model: YOLO, image_path: Path, conf_thresh: float = CONF_THRESH,
         "best_conf": best_conf,
         "tape_pixels": tape_pixels,
         "tape_fraction": tape_pixels / (width * height) if width * height else 0.0,
+        "mask": combined,          # binary HxW numpy mask (1 = predicted tape pixel)
         "annotated": annotated,
     }
 
