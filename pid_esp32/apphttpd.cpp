@@ -40,7 +40,7 @@ typedef struct
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
 static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\nX-Timestamp: %d.%06d\r\n\r\n";
+static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\nX-Timestamp: %lld.%06d\r\n\r\n";
 
 httpd_handle_t camera_httpd = NULL;
 httpd_handle_t control_httpd = NULL;
@@ -177,7 +177,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
     esp_err_t res = ESP_OK;
     size_t _jpg_buf_len = 0;
     uint8_t *_jpg_buf = NULL;
-    char *part_buf[128];
+    char part_buf[128];
 
     static int64_t last_frame = 0;
     if (!last_frame)
@@ -229,7 +229,10 @@ static esp_err_t stream_handler(httpd_req_t *req)
         }
         if (res == ESP_OK)
         {
-            size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
+            size_t hlen = snprintf((char *)part_buf, sizeof(part_buf), _STREAM_PART,
+                                   (unsigned int)_jpg_buf_len,
+                                   (long long)_timestamp.tv_sec,
+                                   (int)_timestamp.tv_usec);
             res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
         }
         if (res == ESP_OK)

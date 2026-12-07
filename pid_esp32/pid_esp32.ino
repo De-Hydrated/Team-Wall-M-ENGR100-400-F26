@@ -129,6 +129,7 @@ void loop() {
   WiFiClient client = server.available();           // Listen for incoming clients
   if (client) {                                     // If you get a client,
     while (client.connected()) {                    // Loop while the client's connected
+      delay(1);                                     // Yield to the RTOS (see below)
       if (client.available()) {                     // If there's bytes to read from the client, get input
         String raw_input = client.readStringUntil('\n'); // read in until newline character
         raw_input.trim();
@@ -150,9 +151,17 @@ void loop() {
           digitalWrite(LED, LOW);  // Turn flash LED OFF
         }
       }
+      // NOTE: this while() busy-waits without a delay(), so the Arduino
+      // loopTask never yields. After a few seconds the ESP32 task watchdog
+      // fires and resets the chip, which forcibly closes the TCP control
+      // socket -- exactly the "ConnectionResetError / WinError 10054" the
+      // laptop logs. The delay(1) at the top of the loop feeds the watchdog
+      // and lets the lwIP and camera tasks run.
     }
     Serial.println("STOP");
     client.stop();                                  // Stop the client connecting.
     Serial.println("Client Disconnected.");
+  } else {
+    delay(1);                                       // Also yield when idle.
   }
 }

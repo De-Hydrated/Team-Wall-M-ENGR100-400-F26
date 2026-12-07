@@ -1,10 +1,14 @@
 import cv2
+import select
 import socket
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import numpy as np
+import torch
+from ultralytics import YOLO
 
 LINE_FOLLOW_IP = '192.168.50.201'
 TCP_PORT = 5005
@@ -41,14 +45,18 @@ LOOKAHEAD_FRACTION = 1.0
 # accounts for the angle, so this is normally left at 0.
 angle_weight = 0
 
+# K_P, K_I, K_D, BS, MS, TS
+# 1.15, 0.08, 0.1, 93, 50, 200 - Kind of working
+# 1.15, 0.01, 0.05, 95, 60, 200 - Working with NN
+
 # PID control constants, moved here from pid_esp32.ino. The PID loop now runs
 # on the laptop; the ESP32 just forwards the finished motor command.
-K_P = 1.6
-K_I = 0.15               # small integral; large values cause oscillation/windup
-K_D = 0.15               # small derivative; large values amplify frame noise
-BASE_SPEED = 75          # steady-state speed; >= 95 needed to push through sawdust
-MIN_SPEED = 75           # inner wheel never drops below this (avoids stalling)
-TOP_SPEED = 255          # full PWM range gives the outer wheel strong turn authority
+K_P = 1.15
+K_I = 0.01               # small integral; large values cause oscillation/windup
+K_D = 0.05               # small derivative; large values amplify frame noise
+BASE_SPEED = 105          # steady-state speed; >= 95 needed to push through sawdust
+MIN_SPEED = 90           # inner wheel never drops below this (avoids stalling)
+TOP_SPEED = 230          # full PWM range gives the outer wheel strong turn authority
 INFLECTION_POINT = 30.0
 PID_DT = 0.2   # fallback dt, used only on the very first frame
 
@@ -75,10 +83,11 @@ CURVE_SPEED = BASE_SPEED       # separate speed used during the hard turn
 STUCK_DIFF_W = 64            # downsample width used for frame comparison
 STUCK_DIFF_H = 48            # downsample height used for frame comparison
 STUCK_DIFF_THRESHOLD = 1.1   # mean abs grayscale diff below which frames = same
-STUCK_FRAMES = 20            # consecutive "same" frames before it's stuck (~2 s)
+STUCK_FRAMES = 25            # consecutive "same" frames before it's stuck (~2 s)
+#STUCK_FRAMES = 999999999
 STUCK_PULSE_SECONDS = 0.75    # how long the push lasts
 STUCK_COOLDOWN_SECONDS = 1.0 # wait after a push before it can trigger again
-PUSH_SPEED = 150             # strong straight push to break free of sawdust
+PUSH_SPEED = 110             # strong straight push to break free of sawdust
 
 # The camera stream is read by a background thread. If the ESP32 stops
 # sending in the middle of a frame, cv2.VideoCapture(...).read() blocks
@@ -95,22 +104,130 @@ WINDOW_NAME = 'Line Follower'
 PART_BOUNDARY = b'--123456789000000000000987654321'
 
 
+# --- Neural network integration ---------------------------------------------
+# Trained YOLO26n-seg "tape" segmentation model (see NN Training/).
+MODEL_PATH = (Path(__file__).resolve().parent / "NN Training" / "runs_v2"
+              / "train" / "weights" / "best.pt")
+CONF_THRESH = 0.25       # ignore NN detections below this confidence
+# CV "belief" normalisation: a tape contour covering this fraction of the frame
+# counts as fully confident (belief 1.0). Larger blob => higher belief.
+CV_BELIEF_FRACTION = 0.05
+NN_WINDOW_NAME = 'Line Follower - Neural Network'
+
+# Control mode. 'continuous' = the original per-frame loop; 'step' = discrete
+# stepping: the rover moves (with steering) for STEP_TIME, stops, waits for BOTH
+# the CV and neural network to finish on a fresh frame, then recalculates.
+# Switch modes here.
+MODE = 'step'
+STEP_TIME = 0.25        # seconds of motion per step (step mode only)
+
+
 def _parse_content_length(buffer, hstart, hend):
     """Return the integer Content-Length from the header bytes [hstart:hend],
-    or -1 if the header is missing or malformed."""
+    or -1 if the header is missing or malformed.
+
+    HTTP header names are case-insensitive, so each header line is matched by
+    its lower-cased name rather than by an exact 'Content-Length:' byte string.
+    """
     headers = bytes(buffer[hstart:hend])
-    idx = headers.find(b'Content-Length:')
-    if idx < 0:
-        return -1
-    idx += len(b'Content-Length:')
-    while idx < len(headers) and headers[idx] in b' \t':
-        idx += 1
-    num_start = idx
-    while idx < len(headers) and 48 <= headers[idx] <= 57:
-        idx += 1
-    if idx == num_start:
-        return -1
-    return int(headers[num_start:idx])
+    for line in headers.split(b'\r\n'):
+        name, separator, value = line.partition(b':')
+        if separator and name.strip().lower() == b'content-length':
+            try:
+                return int(value.strip())
+            except ValueError:
+                return -1
+    return -1
+
+
+def _check_stream_headers(content_type):
+    """Print the stream's Content-Type and verify that its multipart boundary
+    matches PART_BOUNDARY (the header's boundary value omits the leading '--')."""
+    print("Content-Type:", content_type)
+    if not content_type:
+        return
+    expected = PART_BOUNDARY[2:]          # drop the leading '--'
+    for part in content_type.split(';'):
+        name, separator, value = part.strip().partition('=')
+        if separator and name.strip().lower() == 'boundary':
+            # 'value' is a str; PART_BOUNDARY is bytes. Encode to bytes before
+            # comparing, otherwise a str != bytes comparison is always True and
+            # every (correct) boundary would be reported as a mismatch.
+            value = value.strip().strip('"').encode('ascii')
+            if value != expected:
+                print(f"Warning: stream boundary {value!r} differs from "
+                      f"PART_BOUNDARY {PART_BOUNDARY!r}")
+            return
+
+
+def polygon_to_mask(poly_xy, width, height):
+    """Rasterise an (N, 2) polygon contour into a binary H x W uint8 mask."""
+    mask = np.zeros((height, width), dtype=np.uint8)
+    pts = np.asarray(poly_xy, dtype=np.int32).reshape(-1, 1, 2)
+    if len(pts) >= 3:
+        cv2.fillPoly(mask, [pts], 255)
+    return (mask > 0).astype(np.uint8)
+
+
+def fit_line_cte(mask, lookahead_fraction=LOOKAHEAD_FRACTION):
+    """Fit a line to a binary tape mask and return (cte, slope, intercept).
+
+    ``cte`` is the cross-track error (positive = tape left of centre) measured
+    at the lookahead row, using the exact convention of the CV line-fit. Returns
+    None when there are fewer than two tape rows to fit.
+    """
+    if mask is None or not mask.any():
+        return None
+    valid = mask.any(axis=1)
+    if valid.sum() < 2:
+        return None
+    left = np.argmax(mask, axis=1)               # leftmost tape pixel per row
+    right = (mask.shape[1] - 1
+             - np.argmax(mask[:, ::-1], axis=1))  # rightmost tape pixel per row
+    xs = ((left + right) / 2.0)[valid]
+    ys = np.where(valid)[0].astype(np.float64)
+    if xs.size < 2:
+        return None
+    slope, intercept = np.polyfit(ys, xs, 1)
+    y_ref = lookahead_fraction * (mask.shape[0] - 1)
+    x_ref = y_ref * slope + intercept
+    cte = (mask.shape[1] / 2.0) - x_ref
+    return cte, slope, intercept
+
+
+def detect_tape_frame(model, frame_bgr, conf_thresh=CONF_THRESH):
+    """Run the trained YOLO segmentation model on one BGR frame.
+
+    Returns a dict: has_tape, best_conf, mask (binary HxW), annotated (BGR).
+    """
+    device = 0 if torch.cuda.is_available() else "cpu"
+    results = model.predict(source=frame_bgr, conf=conf_thresh,
+                            device=device, verbose=False)
+    res = results[0]
+
+    tape_ids = {i for i, name in model.names.items()
+                if str(name).lower() == "tape"} or {0}
+
+    best_conf = None
+    height, width = res.orig_shape
+    combined = np.zeros((height, width), dtype=np.uint8)   # union of tape masks
+    if res.boxes is not None and len(res.boxes) > 0 and res.masks is not None:
+        classes = res.boxes.cls.cpu().numpy().astype(int)
+        confs = res.boxes.conf.cpu().numpy()
+        polys = res.masks.xy                              # original pixel coords
+        for i, cls in enumerate(classes):
+            if cls not in tape_ids or float(confs[i]) < conf_thresh:
+                continue
+            best_conf = float(confs[i]) if best_conf is None else max(best_conf, float(confs[i]))
+            combined = np.maximum(combined, polygon_to_mask(polys[i], width, height))
+
+    has_tape = bool(combined.sum() > 0)
+    try:
+        annotated = res.plot()          # BGR numpy, already OpenCV-compatible
+    except Exception:
+        annotated = frame_bgr.copy()    # fallback: un-annotated frame
+    return {"has_tape": has_tape, "best_conf": best_conf,
+            "mask": combined, "annotated": annotated}
 
 
 class MJPEGStream:
@@ -137,6 +254,7 @@ class MJPEGStream:
         while not self._stop.is_set():
             try:
                 with self._opener.open(self.url, timeout=self.timeout) as response:
+                    _check_stream_headers(response.headers.get("Content-Type"))
                     buffer = bytearray()
                     while not self._stop.is_set():
                         try:
@@ -181,6 +299,14 @@ class MJPEGStream:
 
                             jpeg = bytes(buffer[jstart:jend])
                             del buffer[:jend]
+                            if not jpeg.startswith(b'\xff\xd8'):
+                                print(f"Invalid JPEG start marker (length {len(jpeg)}, "
+                                      f"Content-Length {length})")
+                                continue
+                            if not jpeg.endswith(b'\xff\xd9'):
+                                print(f"Invalid JPEG end marker (length {len(jpeg)}, "
+                                      f"Content-Length {length})")
+                                continue
                             frame = cv2.imdecode(
                                 np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
                             if frame is not None:
@@ -233,7 +359,11 @@ class ControlLink:
             # Disable Nagle's algorithm so each motor command is sent immediately
             # rather than being delayed/coalesced (the ESP32 reads line-by-line).
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setblocking(False)
+            # Blocking socket with a short timeout. A non-blocking socket makes
+            # sendall() raise BlockingIOError partway through a command, which
+            # silently drops the remaining bytes; a short timeout lets a partial
+            # send raise socket.timeout (an OSError) so we drop and reconnect.
+            sock.settimeout(0.2)
             self.sock = sock
             print(f"Control link up ({self.ip}:{self.port}).")
             return True
@@ -264,9 +394,8 @@ class ControlLink:
         try:
             self.sock.sendall(text.encode('utf-8'))
             return True
-        except (BlockingIOError, InterruptedError):
-            return True
-        except OSError:
+        except OSError as exc:
+            print(f"TCP send error: {type(exc).__name__}: {exc}")
             self._drop()
             return False
 
@@ -279,18 +408,116 @@ class ControlLink:
         if self.sock is None:
             return False
         try:
-            while True:
-                if not self.sock.recv(4096):
-                    self._drop()
-                    return False
-        except (BlockingIOError, InterruptedError):
+            readable, _, _ = select.select([self.sock], [], [], 0)
+            if not readable:
+                return True
+            data = self.sock.recv(4096)
+            if not data:
+                print("ESP32 closed the TCP connection.")
+                self._drop()
+                return False
             return True
-        except OSError:
+        except OSError as exc:
+            print(f"TCP receive error: {type(exc).__name__}: {exc}")
             self._drop()
             return False
 
     def close(self):
         self._drop(quiet=True)
+
+
+class NNWorker:
+    """Runs YOLO tape detection on a background thread, in parallel with the CV
+    loop.
+
+    The main loop calls submit() with the newest frame; the worker keeps only
+    the latest submission (dropping older frames if it falls behind) and stores
+    the most recent finished result for the main loop to read via
+    latest_result(). Model loading happens once in __init__ (a couple of
+    seconds).
+    """
+
+    def __init__(self, model_path):
+        model_path = Path(model_path)
+        if not model_path.exists():
+            raise FileNotFoundError(f"Neural network model not found: {model_path}")
+        print(f"Loading neural network model: {model_path} ...")
+        self.model = YOLO(str(model_path))
+        dev = "CUDA (GPU)" if torch.cuda.is_available() else "CPU"
+        print(f"Neural network loaded on {dev}.")
+
+        self._lock = threading.Lock()
+        self._pending = None          # latest frame awaiting inference (numpy)
+        self._result = None           # latest completed detection dict
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='nn-worker', daemon=True)
+        self._thread.start()
+
+    def submit(self, frame):
+        """Hand the newest frame to the worker (replaces any unprocessed frame)."""
+        with self._lock:
+            self._pending = frame.copy()   # copy so the caller can keep drawing
+
+    def latest_result(self):
+        """Return the most recent completed detection result, or None."""
+        with self._lock:
+            return self._result
+
+    def release(self):
+        self._stop.set()
+
+    def infer(self, frame):
+        """Run one synchronous inference (blocking) and return the result dict,
+        or None if inference fails.
+
+        Used by step mode, where the rover is already stopped and waiting for
+        both algorithms to finish on the same frame.
+        """
+        try:
+            return self._infer(frame)
+        except Exception as e:
+            print(f"NN inference failed: {e}")
+            return None
+
+    def _infer(self, frame):
+        """Run the model on one frame and return the result dict."""
+        t0 = time.perf_counter()
+        det = detect_tape_frame(self.model, frame)
+        nn_ms = (time.perf_counter() - t0) * 1000.0
+
+        has_tape = det['has_tape']
+        belief = det['best_conf'] if has_tape else 0.0
+        cte = None
+        if has_tape:
+            fitted = fit_line_cte(det['mask'])
+            if fitted is not None:
+                cte = fitted[0]
+
+        return {
+            'has_tape': has_tape,
+            'belief': belief,
+            'cte': cte,
+            'nn_ms': nn_ms,
+            'annotated': det['annotated'],
+        }
+
+    def _run(self):
+        while not self._stop.is_set():
+            with self._lock:
+                frame = self._pending
+                self._pending = None
+            if frame is None:
+                time.sleep(0.005)
+                continue
+
+            try:
+                result = self._infer(frame)
+            except Exception as e:
+                print(f"NN inference failed: {e}")
+                continue
+
+            with self._lock:
+                self._result = result
 
 
 def window_closed():
@@ -428,29 +655,39 @@ def build_display(frame, mask):
     return np.hstack([frame, mask_panel])
 
 
-def follow_line(link):
+def follow_line(link, nn_worker):
     stream = MJPEGStream(line_follow_url)
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+    cv2.namedWindow(NN_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     try:
         cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
+        cv2.setWindowProperty(NN_WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1)
     except cv2.error:
         pass
 
-    # Show the window immediately so it is visible even if the camera link is
-    # still coming up (and so an early control-link loss cannot hide it).
+    # Show the windows immediately so they are visible even if the camera link
+    # is still coming up (and so an early control-link loss cannot hide them).
     waiting = np.zeros((240, 480, 3), np.uint8)
     cv2.putText(waiting, "Waiting for camera stream...", (12, 125),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    nn_waiting = np.zeros((240, 320, 3), np.uint8)
+    cv2.putText(nn_waiting, "Neural network: warming up...", (12, 125),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
     cv2.imshow(WINDOW_NAME, waiting)
+    cv2.imshow(NN_WINDOW_NAME, nn_waiting)
     cv2.waitKey(1)
 
     last_seq = 0
     last_frame_at = time.time()
     stop_sent = False
-    window_ready = True      # the placeholder above already created the window
+    window_ready = True      # the placeholders above already created the windows
     pid = PIDController()    # PID state lives here now, not on the ESP32
     stuck = StuckDetector()  # watches for a wedged rover
     in_curve = False         # whether the hard curve turn is currently active
+
+    # Running timing statistics (reported to the console each frame).
+    frame_ms_sum = 0.0
+    frame_ms_count = 0
 
     try:
         while True:
@@ -476,6 +713,7 @@ def follow_line(link):
             last_seq = seq
             last_frame_at = time.time()
             stop_sent = False
+            t_frame_start = time.perf_counter()
 
             # Blur the frame to reduce noise
             frame = cv2.GaussianBlur(frame, (5, 5), 0)
@@ -507,33 +745,57 @@ def follow_line(link):
             # Get frame center
             center_of_frame = np.array([frame.shape[1] / 2, frame.shape[0] / 2], int)
 
+            # --- CV detection: cross-track error + belief -------------------
+            # CV belief = largest tape contour area, normalised so ~5% of the
+            # frame counts as "fully confident" (0..1); 0 when no tape is seen.
+            frame_area = frame.shape[0] * frame.shape[1]
+            cv_has_tape = False
+            cv_belief = 0.0
+            cv_cte = 0.0
+            cv_slope = 0.0
+            cv_intercept = 0.0
+            if bestContour is not None:
+                mask = np.zeros_like(gray_threshold)
+                cv2.drawContours(mask, [bestContour], -1, 255, -1)
+                fitted = fit_line_cte(mask)
+                if fitted is not None:
+                    cv_cte, cv_slope, cv_intercept = fitted
+                    cv_has_tape = True
+                    cv_belief = min(1.0, cv2.contourArea(bestContour) / (frame_area * CV_BELIEF_FRACTION))
+
+            # --- Neural network: continuous mode submits to the background
+            # worker; step mode waits synchronously for the same frame ---------
+            if MODE == 'step':
+                nn_res = nn_worker.infer(frame)
+            else:
+                nn_worker.submit(frame)
+                nn_res = nn_worker.latest_result()
+            nn_belief = 0.0
+            if nn_res is None:
+                winner = 'WARMUP'
+                cte = None
+            else:
+                nn_belief = nn_res['belief']
+                nn_has = nn_res['has_tape'] and nn_res['cte'] is not None
+                if nn_has and cv_has_tape:
+                    winner, cte = ('NN', nn_res['cte']) if nn_belief >= cv_belief else ('CV', cv_cte)
+                elif nn_has:
+                    winner, cte = 'NN', nn_res['cte']
+                elif cv_has_tape:
+                    winner, cte = 'CV', cv_cte
+                else:
+                    winner, cte = 'NONE', None
+
+            # --- Steering ---------------------------------------------------
+            # The fused cross-track error drives the PID (angle_weight is 0, so
+            # the combined error is just the CTE). While both algorithms are
+            # still warming up, or when neither sees tape, the rover is stopped.
+            error = cte if cte is not None else 0.0
+            angle_error = cv_slope
+            moved = False          # whether a movement command was sent this frame
+
             try:
-                if bestContour is not None:
-                    # Fit a line to the tape contour (per-row centre, vectorized).
-                    mask = np.zeros_like(gray_threshold)
-                    cv2.drawContours(mask, [bestContour], -1, 255, -1)
-                    valid = mask.any(axis=1)                     # rows that hit tape
-                    left = np.argmax(mask, axis=1)               # leftmost tape pixel
-                    right = (mask.shape[1] - 1
-                             - np.argmax(mask[:, ::-1], axis=1))  # rightmost tape pixel
-                    xs = ((left + right) / 2.0)[valid]
-                    ys = np.where(valid)[0].astype(np.float64)
-
-                    slope, intercept = np.polyfit(ys, xs, 1)
-
-                    # Cross-track error at the lookahead row (near the bottom of
-                    # the frame, the part of the tape closest to the rover).
-                    y_ref = LOOKAHEAD_FRACTION * (frame.shape[0] - 1)
-                    x_ref = y_ref * slope + intercept
-                    offset_error = center_of_frame[0] - x_ref
-
-                    # Angle error (slope relative to vertical), shown for
-                    # diagnostics only; the lookahead CTE already accounts for it.
-                    angle_error = slope
-
-                    # Combined error
-                    error = offset_error + angle_weight * angle_error
-
+                if cte is not None:
                     # Run the PID loop and build the motor command.
                     if ENABLE_CURVE:
                         # Hysteresis: enter curve mode when the line is curved or
@@ -565,8 +827,9 @@ def follow_line(link):
                         base = BASE_SPEED
 
                     # If the camera has been static (rover wedged in sawdust),
-                    # do a strong straight push to break free.
-                    pulsing = stuck.update(frame)
+                    # do a strong straight push to break free. Disabled in step
+                    # mode, where the stop-start cycle would trip it.
+                    pulsing = False if MODE == 'step' else stuck.update(frame)
 
                     if pulsing:
                         # Full straight push: ignore steering while stuck, so both
@@ -581,29 +844,25 @@ def follow_line(link):
 
                     pid_cmd = f"{left_side_speed:.2f},{right_side_speed:.2f},{direction}"
 
-                    # Draw detected contour
-                    status_text = "Line: FOUND - CURVE" if in_curve else "Line: FOUND"
-                    if in_curve:
-                        print("Line: FOUND-CURVE")
+                    # Draw the CV detection (contour + fitted line) and status.
+                    status_text = f"Line: FOUND [{winner}]" + (" - CURVE" if in_curve else "")
                     cv2.putText(frame, status_text, (0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                    cv2.drawContours(frame, [bestContour], -1, (0, 255, 0), 2)
+                    if bestContour is not None:
+                        cv2.drawContours(frame, [bestContour], -1, (0, 255, 0), 2)
+                        y1 = 0
+                        x1 = int(y1 * cv_slope + cv_intercept)
+                        y2 = frame.shape[0] - 1
+                        x2 = int(y2 * cv_slope + cv_intercept)
+                        cv2.line(frame, (x1, y1), (x2, y2), (255, 0, 255), 2)
 
-                    # Draw fitted line across image
-                    y1 = 0
-                    x1 = int(y1 * slope + intercept)
-                    y2 = frame.shape[0] - 1
-                    x2 = int(y2 * slope + intercept)
-                    cv2.line(frame, (x1, y1), (x2, y2), (255, 0, 255), 2)
-
-                    # Display errors
-                    cv2.putText(frame, f"Offset error: {offset_error:.1f}  Angle error: {angle_error:.2f}", (0, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255))
-                    cv2.putText(frame, f"Combined error: {error:.1f}", (0, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255))
-                    #print(f"Offset error: {offset_error:.1f}, Angle error: {angle_error:.3f}, Combined error: {error:.1f}") #don't let it block real useful info
-                    #print(f"  -> PID cmd: {pid_cmd}" + ("  [CURVE]" if curved else "") + ("  [PUSH]" if pulsing else ""))
+                    cv2.putText(frame, f"Fused error: {error:.1f}  winner: {winner}", (0, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255))
+                    cv2.putText(frame, f"CV bel: {cv_belief:.2f}  NN bel: {nn_belief:.2f}", (0, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255))
 
                     link.send(pid_cmd + "\n")
+                    moved = True
                 else:
-                    cv2.putText(frame, "Line: NOT FOUND", (0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                    status = "Line: WARMUP" if winner == 'WARMUP' else "Line: NOT FOUND"
+                    cv2.putText(frame, status, (0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
                     link.send("STOP\n")
                     pid.reset()      # drop any accumulated error while the tape was lost
                     in_curve = False
@@ -619,11 +878,33 @@ def follow_line(link):
 
             # Display the camera view and the mask side by side
             cv2.imshow(WINDOW_NAME, build_display(frame, gray_threshold))
+
+            # Display the neural network's recognition in its own window.
+            if nn_res is not None and nn_res.get('annotated') is not None:
+                cv2.imshow(NN_WINDOW_NAME, nn_res['annotated'])
+            else:
+                cv2.imshow(NN_WINDOW_NAME, nn_waiting)
+
             window_ready = True
             key = cv2.waitKey(1) & 0xFF
             if key == ord('q') or window_closed():
                 link.send("STOP\n")
                 break
+
+            # Report per-frame processing time and the NN's own latency.
+            frame_ms = (time.perf_counter() - t_frame_start) * 1000.0
+            frame_ms_sum += frame_ms
+            frame_ms_count += 1
+            avg_frame_ms = frame_ms_sum / frame_ms_count
+            nn_ms = nn_res['nn_ms'] if nn_res is not None else float('nan')
+            print(f"[f{seq:>4}] {winner:6s} cv={cv_belief:.2f} nn={nn_belief:.2f} err={error:6.1f} | "
+                  f"frame {frame_ms:6.1f}ms (avg {avg_frame_ms:6.1f}ms) | nn {nn_ms:6.1f}ms")
+
+            # In step mode, hold the movement command for STEP_TIME, then stop
+            # before the next measurement.
+            if MODE == 'step' and moved:
+                time.sleep(STEP_TIME)
+                link.send("STOP\n")
 
             # If the ESP32 rebooted or dropped us, keep the camera running and
             # reconnect in the background instead of exiting.
@@ -633,16 +914,20 @@ def follow_line(link):
         stream.release()
         link.send("STOP\n")
         link.close()
+        nn_worker.release()
         cv2.destroyAllWindows()
 
 
 def main():
     time.sleep(5)
+    # Load the neural network model up-front (this takes a couple of seconds).
+    nn_worker = NNWorker(MODEL_PATH)
+
     # Connect to the line following ESP32 (retries itself if it is booting)
     control_link = ControlLink(LINE_FOLLOW_IP, TCP_PORT)
 
     # start following the line
-    follow_line(control_link)
+    follow_line(control_link, nn_worker)
 
 
 if __name__ == "__main__":
